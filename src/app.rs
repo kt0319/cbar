@@ -106,6 +106,7 @@ enum Message {
         plugin: Box<PluginState>,
     },
     RefreshAll,
+    Surface(cosmic::surface::Action),
     ExternalRefresh(String),
     TogglePluginSelection(String),
     OpenPluginCatalog,
@@ -283,6 +284,11 @@ impl cosmic::Application for CBarApplet {
                 if pending {
                     return self.request_refresh_for_index(index, force);
                 }
+            }
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Cosmic(
+                    cosmic::app::Action::Surface(action),
+                ));
             }
             Message::RefreshAll => {
                 return self.spawn_due_refreshes(true);
@@ -706,7 +712,22 @@ impl cosmic::Application for CBarApplet {
                         .padding([0, plugin_padding])
                         .class(cosmic::theme::Button::AppletIcon);
 
-                buttons = buttons.push(button);
+                let button_element: Element<'_, Message> =
+                    match plugin.last_output.title_params.tooltip.clone() {
+                        Some(tooltip) => self
+                            .core
+                            .applet
+                            .applet_tooltip(
+                                button,
+                                tooltip,
+                                self.popup.is_some(),
+                                Message::Surface,
+                                None,
+                            )
+                            .into(),
+                        None => button.into(),
+                    };
+                buttons = buttons.push(button_element);
             }
 
             buttons.into()
@@ -1099,27 +1120,48 @@ fn render_entry(
         .width(Length::Fill);
 
     if let Some(_expanded) = submenu_expanded {
-        return menu_button(content)
-            .padding([8, 16])
-            .on_press(Message::ToggleSubmenu {
-                plugin_index,
-                label: entry.text.clone(),
-            })
-            .into();
+        return with_entry_tooltip(
+            menu_button(content)
+                .padding([8, 16])
+                .on_press(Message::ToggleSubmenu {
+                    plugin_index,
+                    label: entry.text.clone(),
+                })
+                .into(),
+            entry,
+        );
     }
 
     if entry.params.disabled {
-        return content.into();
+        return with_entry_tooltip(content.into(), entry);
     }
 
-    menu_button(content)
-        .padding([8, 16])
-        .on_press(Message::RunEntry {
-            plugin_index,
-            entry_index,
-            alternate: is_alternate,
-        })
-        .into()
+    with_entry_tooltip(
+        menu_button(content)
+            .padding([8, 16])
+            .on_press(Message::RunEntry {
+                plugin_index,
+                entry_index,
+                alternate: is_alternate,
+            })
+            .into(),
+        entry,
+    )
+}
+
+fn with_entry_tooltip(
+    row_element: Element<'static, Message>,
+    entry: &crate::parser::MenuEntry,
+) -> Element<'static, Message> {
+    match entry.params.tooltip.clone() {
+        Some(tooltip) => widget::tooltip(
+            row_element,
+            text::body(tooltip),
+            widget::tooltip::Position::Bottom,
+        )
+        .into(),
+        None => row_element,
+    }
 }
 
 fn push_plugin_menu<'a>(
