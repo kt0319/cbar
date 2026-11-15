@@ -727,7 +727,12 @@ impl cosmic::Application for CBarApplet {
                             .into(),
                         None => button.into(),
                     };
-                buttons = buttons.push(button_element);
+                buttons = buttons.push(widget::mouse_area(button_element).on_right_press(
+                    Message::TogglePopup {
+                        plugin_index: None,
+                        popup_view: PopupView::Settings,
+                    },
+                ));
             }
 
             buttons.into()
