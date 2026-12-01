@@ -36,9 +36,9 @@ use tokio::process::Command;
 
 const APP_ID: &str = "io.github.alexprates.CBar";
 const REPOSITORY_URL: &str = "https://github.com/alexandreprates/cbar";
-const PANEL_IMAGE_HEIGHT: u16 = 28;
-const PLUGIN_MENU_POPUP_WIDTH: f32 = 600.0;
-const PLUGIN_MENU_POPUP_MIN_WIDTH: f32 = 400.0;
+const PANEL_IMAGE_HEIGHT: u16 = 22;
+const PLUGIN_MENU_POPUP_WIDTH: f32 = 280.0;
+const PLUGIN_MENU_POPUP_MIN_WIDTH: f32 = 180.0;
 const MENU_POPUP_WIDTH: f32 = 420.0;
 const MENU_POPUP_MIN_WIDTH: f32 = 360.0;
 const CATALOG_POPUP_WIDTH: f32 = 520.0;
@@ -77,10 +77,10 @@ struct CBarApplet {
     catalog_status: Option<String>,
     catalog_installations: CatalogInstallations,
     catalog_installations_path: PathBuf,
+    expanded_submenus: HashSet<SubmenuKey>,
     activation_tx: Option<calloop::channel::Sender<TokenRequest>>,
     activation_request_seq: u64,
     pending_activation: Vec<(String, PluginState, MenuEntry)>,
-    expanded_submenus: HashSet<(usize, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +132,7 @@ enum Message {
     },
     ToggleSubmenu {
         plugin_index: usize,
+        entry_index: usize,
         label: String,
     },
     EntryFinished(Result<bool, String>),
@@ -339,6 +340,7 @@ impl cosmic::Application for CBarApplet {
                 match result {
                     Ok(plugins) => {
                         let count = plugins.len();
+                        self.reload_catalog_installations();
                         let installations_changed = reconcile_catalog_installations(
                             &mut self.catalog_installations,
                             &plugins,
@@ -386,6 +388,7 @@ impl cosmic::Application for CBarApplet {
                 match result {
                     Ok(result) => {
                         let plugin_name = result.install_name.clone();
+                        self.reload_catalog_installations();
                         self.catalog_installations
                             .plugins
                             .insert(result.plugin_id, result.installation);
@@ -448,6 +451,7 @@ impl cosmic::Application for CBarApplet {
                 match result {
                     Ok(result) => {
                         let plugin_name = result.install_name.clone();
+                        self.reload_catalog_installations();
                         self.catalog_installations
                             .plugins
                             .insert(result.plugin_id, result.installation);
@@ -498,6 +502,7 @@ impl cosmic::Application for CBarApplet {
                 match result {
                     Ok(result) => {
                         let plugin_name = result.install_name.clone();
+                        self.reload_catalog_installations();
                         self.catalog_installations.plugins.remove(&result.plugin_id);
                         let mut config_changed = false;
                         if let Some(enabled_plugins) = self.config.enabled_plugins.as_mut() {
@@ -565,13 +570,17 @@ impl cosmic::Application for CBarApplet {
             },
             Message::ToggleSubmenu {
                 plugin_index,
+                entry_index,
                 label,
             } => {
-                let key = (plugin_index, label);
-                if !self.expanded_submenus.remove(&key) {
-                    self.expanded_submenus
-                        .retain(|(index, _)| *index != plugin_index);
-                    self.expanded_submenus.insert(key);
+                if let Some(plugin) = self.plugins.get(plugin_index) {
+                    toggle_submenu(
+                        &mut self.expanded_submenus,
+                        plugin.menu_entries(),
+                        plugin_index,
+                        entry_index,
+                        label,
+                    );
                 }
             }
             Message::RunEntry {
@@ -588,40 +597,29 @@ impl cosmic::Application for CBarApplet {
                         entry
                     };
 
-                    // refresh=trueはメニュー内で状態を更新して見せたい操作(トグル・pull待ち等)
-                    // のためポップアップを開いたままにするが、それ以外(設定アプリを開く等の
-                    // 起動系)は実行後すぐ開いたウィンドウを触れるようポップアップを閉じる。
-                    let close_popup_task = if !chosen_entry.params.refresh {
-                        self.popup_plugin_index = None;
-                        self.popup.take().map(destroy_popup)
-                    } else {
-                        None
-                    };
-
-                    // 実行前にxdg-activationトークンを取得しておく。トークン無しで起動した
-                    // GUIアプリ(例: cosmic-settings)は、既存ウィンドウが裏に隠れていても
-                    // コンポジタが前面に出してくれない(単にページだけ切り替わって見えなくなる)。
-                    let run_task = if let Some(tx) = &self.activation_tx {
+                    // Request an xdg-activation token before running the entry. GUI apps
+                    // started without one (e.g. cosmic-settings) are not raised by the
+                    // compositor when a window already exists behind other windows.
+                    if let Some(tx) = &self.activation_tx {
                         let request_id = format!("cbar-entry-{}", self.activation_request_seq);
-                        self.activation_request_seq += 1;
-                        self.pending_activation
-                            .push((request_id.clone(), plugin, chosen_entry));
-                        let _ = tx.send(TokenRequest {
-                            app_id: APP_ID.to_string(),
-                            exec: request_id,
-                        });
-                        Task::none()
-                    } else {
-                        Task::perform(
-                            async move { trigger_entry(&plugin, &chosen_entry, None).await },
-                            app_message(Message::EntryFinished),
-                        )
-                    };
+                        let sent = tx
+                            .send(TokenRequest {
+                                app_id: APP_ID.to_string(),
+                                exec: request_id.clone(),
+                            })
+                            .is_ok();
+                        if sent {
+                            self.activation_request_seq += 1;
+                            self.pending_activation
+                                .push((request_id, plugin, chosen_entry));
+                            return Task::none();
+                        }
+                        self.activation_tx = None;
+                    }
 
-                    return Task::batch(
-                        close_popup_task
-                            .into_iter()
-                            .chain(std::iter::once(run_task)),
+                    return Task::perform(
+                        async move { trigger_entry(&plugin, &chosen_entry, None).await },
+                        app_message(Message::EntryFinished),
                     );
                 }
             }
@@ -638,6 +636,15 @@ impl cosmic::Application for CBarApplet {
                 }
                 TokenUpdate::Finished => {
                     self.activation_tx = None;
+                    // No token will arrive for requests that are still waiting; run them
+                    // without one instead of dropping the click.
+                    let pending = std::mem::take(&mut self.pending_activation);
+                    return Task::batch(pending.into_iter().map(|(_, plugin, entry)| {
+                        Task::perform(
+                            async move { trigger_entry(&plugin, &entry, None).await },
+                            app_message(Message::EntryFinished),
+                        )
+                    }));
                 }
                 TokenUpdate::ActivationToken { token, exec } => {
                     if let Some(pos) = self
@@ -729,7 +736,7 @@ impl cosmic::Application for CBarApplet {
                     };
                 buttons = buttons.push(widget::mouse_area(button_element).on_right_press(
                     Message::TogglePopup {
-                        plugin_index: None,
+                        plugin_index: Some(plugin_index),
                         popup_view: PopupView::Settings,
                     },
                 ));
@@ -857,8 +864,8 @@ impl cosmic::Application for CBarApplet {
         Subscription::batch(vec![
             time::every(Duration::from_secs(1)).map(|_| Message::Tick),
             rectangle_tracker_subscription(0).map(|event| Message::Rectangle(event.1)),
-            activation_token_subscription(0).map(Message::ActivationToken),
             external_refresh_subscription(),
+            activation_token_subscription(0).map(Message::ActivationToken),
         ])
     }
 
@@ -1037,6 +1044,15 @@ impl CBarApplet {
         )
     }
 
+    // The installation registry is shared by every instance, so re-read it right before
+    // changing it; otherwise saving this instance's copy would undo what another one wrote.
+    fn reload_catalog_installations(&mut self) {
+        match load_catalog_installations(&self.catalog_installations_path) {
+            Ok(installations) => self.catalog_installations = installations,
+            Err(err) => tracing::warn!("keeping in-memory catalog installations: {err}"),
+        }
+    }
+
     fn persist_catalog_installations(&self) -> Task<Message> {
         let installations_path = self.catalog_installations_path.clone();
         let installations = self.catalog_installations.clone();
@@ -1068,16 +1084,70 @@ impl CBarApplet {
 const SUBMENU_ARROW_SIZE: u16 = 24;
 const EXPANDED_GROUP_TINT_ALPHA: f32 = 0.04;
 
+// Identified by position as well as label so that sibling entries sharing a label
+// expand independently.
+type SubmenuKey = (usize, usize, String);
+
 fn has_submenu(entries: &[MenuEntry], entry_index: usize) -> bool {
     let entry = &entries[entry_index];
     let has_action = entry.params.shell.is_some()
         || entry.params.href.is_some()
         || !entry.params.params.is_empty();
     !entry.separator
+        && !entry.params.disabled
         && !has_action
         && entries
-            .get(entry_index + 1)
-            .is_some_and(|next| !next.separator && next.level > entry.level)
+            .iter()
+            .skip(entry_index + 1)
+            .take_while(|next| next.level > entry.level)
+            .any(|next| !next.separator)
+}
+
+fn submenu_ancestors(entries: &[MenuEntry], entry_index: usize) -> Vec<usize> {
+    let Some(entry) = entries.get(entry_index) else {
+        return Vec::new();
+    };
+    let mut level = entry.level;
+    let mut ancestors = Vec::new();
+    for index in (0..entry_index).rev() {
+        let candidate = &entries[index];
+        if !candidate.separator && candidate.level < level {
+            ancestors.push(index);
+            level = candidate.level;
+        }
+    }
+    ancestors
+}
+
+// Opening a submenu closes the other expanded branches of the same plugin but keeps its
+// ancestors open; closing one also forgets the expanded state of everything below it.
+fn toggle_submenu(
+    expanded: &mut HashSet<SubmenuKey>,
+    entries: &[MenuEntry],
+    plugin_index: usize,
+    entry_index: usize,
+    label: String,
+) {
+    let Some(entry) = entries.get(entry_index) else {
+        return;
+    };
+    let key = (plugin_index, entry_index, label);
+    if expanded.remove(&key) {
+        let level = entry.level;
+        let descendants = entries
+            .iter()
+            .enumerate()
+            .skip(entry_index + 1)
+            .take_while(|(_, candidate)| candidate.level > level)
+            .map(|(index, _)| index)
+            .collect::<HashSet<_>>();
+        expanded
+            .retain(|(plugin, index, _)| *plugin != plugin_index || !descendants.contains(index));
+    } else {
+        let ancestors = submenu_ancestors(entries, entry_index);
+        expanded.retain(|(plugin, index, _)| *plugin != plugin_index || ancestors.contains(index));
+        expanded.insert(key);
+    }
 }
 
 fn render_entry(
@@ -1127,9 +1197,10 @@ fn render_entry(
     if let Some(_expanded) = submenu_expanded {
         return with_entry_tooltip(
             menu_button(content)
-                .padding([8, 16])
+                .padding([2, 0])
                 .on_press(Message::ToggleSubmenu {
                     plugin_index,
+                    entry_index,
                     label: entry.text.clone(),
                 })
                 .into(),
@@ -1143,7 +1214,7 @@ fn render_entry(
 
     with_entry_tooltip(
         menu_button(content)
-            .padding([8, 16])
+            .padding([2, 0])
             .on_press(Message::RunEntry {
                 plugin_index,
                 entry_index,
@@ -1173,7 +1244,7 @@ fn push_plugin_menu<'a>(
     mut content: cosmic::widget::Column<'a, Message, cosmic::Theme>,
     plugin_index: usize,
     plugin: &'a PluginState,
-    expanded_submenus: &HashSet<(usize, String)>,
+    expanded_submenus: &HashSet<SubmenuKey>,
 ) -> cosmic::widget::Column<'a, Message, cosmic::Theme> {
     let mut has_intro = false;
 
@@ -1224,10 +1295,13 @@ fn push_plugin_menu<'a>(
         }
 
         let submenu_expanded = has_submenu(entries, entry_index)
-            .then(|| expanded_submenus.contains(&(plugin_index, entry.text.clone())));
+            .then(|| expanded_submenus.contains(&(plugin_index, entry_index, entry.text.clone())));
         match submenu_expanded {
             Some(false) => collapsed_level = Some(entry.level),
-            Some(true) => open_group = Some((entry.level, Vec::new())),
+            // A group that is already open keeps collecting its nested submenus, so an
+            // expanded child does not replace (and drop) the parent's entries.
+            Some(true) if open_group.is_none() => open_group = Some((entry.level, Vec::new())),
+            Some(true) => {}
             None => {}
         }
 
@@ -1989,9 +2063,6 @@ fn image_element(image: &EmbeddedImage, size: u16) -> Option<Element<'static, Me
     })
 }
 
-// 外部プロセス(cosmic-workspace-info watch等)がUnixソケット経由で「このプラグインファイル名を
-// 即時リフレッシュして」と伝えてくるためのsubscription。1行=1プラグインファイル名。
-// ソケットが無い/接続が来ない間は何もしない(1秒Tickによる通常ポーリングは別途動き続ける)。
 fn external_refresh_socket_path() -> String {
     let file_name = match INSTANCE_NAME.get().and_then(Option::as_deref) {
         Some(instance) => format!("cbar-{instance}.sock"),
@@ -2001,11 +2072,13 @@ fn external_refresh_socket_path() -> String {
     format!("{dir}/{file_name}")
 }
 
+// Lets external processes ask for an immediate refresh of one plugin by writing its file
+// name (one per line) to a Unix socket. Regular interval polling keeps running regardless.
 fn external_refresh_subscription() -> Subscription<Message> {
     Subscription::run(|| {
         cosmic::iced::stream::channel(
             16,
-            |mut output: futures::channel::mpsc::Sender<Message>| async move {
+            |output: futures::channel::mpsc::Sender<Message>| async move {
                 use futures::SinkExt;
                 use tokio::io::AsyncBufReadExt;
                 use tokio::net::UnixListener;
@@ -2020,13 +2093,18 @@ fn external_refresh_subscription() -> Subscription<Message> {
                     let Ok((stream, _)) = listener.accept().await else {
                         continue;
                     };
-                    let reader = tokio::io::BufReader::new(stream);
-                    let mut lines = reader.lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if output.send(Message::ExternalRefresh(line)).await.is_err() {
-                            return;
+                    // Serve each connection in its own task so a client that keeps its
+                    // connection open does not block the others.
+                    let mut output = output.clone();
+                    tokio::spawn(async move {
+                        let reader = tokio::io::BufReader::new(stream);
+                        let mut lines = reader.lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            if output.send(Message::ExternalRefresh(line)).await.is_err() {
+                                return;
+                            }
                         }
-                    }
+                    });
                 }
             },
         )
@@ -2067,6 +2145,75 @@ mod submenu_tests {
     #[test]
     fn separator_is_never_a_submenu_parent() {
         let entries = vec![entry(0, true), entry(1, false)];
+        assert!(!has_submenu(&entries, 0));
+    }
+
+    #[test]
+    fn disabled_parent_is_not_a_submenu() {
+        let mut parent = entry(0, false);
+        parent.params.disabled = true;
+        let entries = vec![parent, entry(1, false)];
+        assert!(!has_submenu(&entries, 0));
+    }
+
+    #[test]
+    fn opening_nested_submenu_keeps_ancestors_expanded() {
+        let entries = vec![entry(0, false), entry(1, false), entry(2, false)];
+        let mut expanded = HashSet::new();
+        toggle_submenu(&mut expanded, &entries, 0, 0, String::new());
+        toggle_submenu(&mut expanded, &entries, 0, 1, String::new());
+        assert!(expanded.contains(&(0, 0, String::new())));
+        assert!(expanded.contains(&(0, 1, String::new())));
+    }
+
+    #[test]
+    fn opening_a_sibling_closes_the_other_branch() {
+        let entries = vec![
+            entry(0, false),
+            entry(1, false),
+            entry(0, false),
+            entry(1, false),
+        ];
+        let mut expanded = HashSet::new();
+        toggle_submenu(&mut expanded, &entries, 0, 0, String::new());
+        toggle_submenu(&mut expanded, &entries, 0, 2, String::new());
+        assert_eq!(expanded.len(), 1);
+        assert!(expanded.contains(&(0, 2, String::new())));
+    }
+
+    #[test]
+    fn parents_with_the_same_label_expand_independently() {
+        let entries = vec![
+            entry(0, false),
+            entry(1, false),
+            entry(0, false),
+            entry(1, false),
+        ];
+        let mut expanded = HashSet::new();
+        toggle_submenu(&mut expanded, &entries, 0, 0, "same".to_owned());
+        assert!(expanded.contains(&(0, 0, "same".to_owned())));
+        assert!(!expanded.contains(&(0, 2, "same".to_owned())));
+    }
+
+    #[test]
+    fn closing_a_parent_forgets_expanded_descendants() {
+        let entries = vec![entry(0, false), entry(1, false), entry(2, false)];
+        let mut expanded = HashSet::new();
+        toggle_submenu(&mut expanded, &entries, 0, 0, String::new());
+        toggle_submenu(&mut expanded, &entries, 0, 1, String::new());
+        toggle_submenu(&mut expanded, &entries, 0, 0, String::new());
+        assert!(expanded.is_empty());
+    }
+
+    #[test]
+    fn parent_whose_first_child_is_a_separator_has_submenu() {
+        let entries = vec![entry(0, false), entry(1, true), entry(1, false)];
+        assert!(has_submenu(&entries, 0));
+    }
+
+    #[test]
+    fn parent_with_only_nested_separators_has_no_submenu() {
+        let entries = vec![entry(0, false), entry(1, true), entry(0, false)];
         assert!(!has_submenu(&entries, 0));
     }
 }

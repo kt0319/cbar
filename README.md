@@ -116,7 +116,7 @@ Supported item syntax:
 
 - first line as panel title
 - `---` to separate panel output from popup items
-- `--` for submenu depth, rendered as indentation in the popup
+- `--` for submenu depth; an item with children toggles them open and closed when clicked, one submenu at a time per plugin
 - `href=...`
 - `shell=...` / `bash=...`
 - `param1=...`, `param2=...`, ...
@@ -126,11 +126,15 @@ Supported item syntax:
 - `alternate=true`
 - `disabled=true`
 - `trim=true|false`
+- `color=#rrggbb` (also `#rgb` and `#rrggbbaa`; named colors are not supported) to color the item text
+- `size=N` to set the font size of the item text
+- `width=N` on the first (panel title) line to set the popup width in pixels
+- `tooltip="..."` to show a hint when hovering the panel icon or a popup item (quote values that contain spaces)
 
 Notes:
 
 - `alternate=true` is adapted for COSMIC by rendering an explicit `[alt]` entry in the popup. Modifier-key alternate entries do not map directly to this applet UI.
-- nested menu items are currently rendered as indented entries, not true nested popup submenus.
+- items that have children and no action of their own act as submenu toggles; if the parent has an action (`href`, `shell`, ...), its children are always shown instead.
 
 ## Inspiration
 
@@ -145,19 +149,6 @@ The plugin output format is inspired by [xbar](https://github.com/matryer/xbar),
 3. `~/.config/cbar/plugins`
 
 Showcase plugins are included under [plugins/](plugins/) to demonstrate panel output, popup structure, actions, environment configuration, refresh behavior, and dynamic status rows.
-
-## Multiple Panel Instances
-
-`cbar --instance <name>` runs an independent applet that shows only the plugins listed in `~/.config/cbar/config-<name>.json`. Each instance has its own `.desktop` entry, so it can be placed anywhere in the COSMIC panel.
-
-Create an instance for a plugin and put it in the panel in one step:
-
-```bash
-scripts/add-plugin.sh 5-my-tool.1m.sh        # right side (default)
-scripts/add-plugin.sh 5-my-tool.1m.sh start  # left side
-```
-
-The instance name is derived from the file name (`5-my-tool.1m.sh` -> `my-tool`). The script edits `plugins_wings` of the COSMIC panel config and aborts without changes if the format is unexpected. To only create the instance, use `scripts/install-instance.sh <name> [plugin-file-name]` and add it from COSMIC settings.
 
 ## Plugin Environment
 
@@ -178,6 +169,24 @@ CBAR_SERVICE_UNITS="docker,user:pipewire"
 Missing env files are ignored. Lines starting with `#` are comments.
 
 Showcase and catalog plugins that expose configurable `CBAR_*` values include an `Edit cbar env` popup action. The action creates `~/.config/cbar/env` when needed and opens it with COSMIC's editor, falling back to the desktop opener when `cosmic-edit` is unavailable.
+
+## External Refresh
+
+Other processes can ask cbar to refresh a single plugin immediately, without waiting for its interval. Write the plugin file name, one per line, to the Unix socket `$XDG_RUNTIME_DIR/cbar.sock`:
+
+```bash
+echo "clock.1s.sh" | ncat --send-only -U "$XDG_RUNTIME_DIR/cbar.sock"
+```
+
+Names that do not match a loaded plugin are ignored.
+
+The socket is created when cbar starts and replaces a previous file at the same path, so only one cbar per `$XDG_RUNTIME_DIR` is reachable through it (instances started with `--instance` use their own socket, see below).
+
+## Multiple Panel Instances
+
+COSMIC starts one applet process per desktop entry, so a single cbar cannot be placed in the panel twice with different plugins. `scripts/install-instance.sh <name>` installs an extra desktop entry that launches `cbar --instance <name>`; add it to the panel like any other applet. `scripts/add-plugin.sh <plugin-file-name> [start|end]` creates an instance named after the plugin file and adds it to the COSMIC panel config in one step.
+
+Each instance keeps its own plugin selection in `~/.config/cbar/config-<name>.json` (a new instance starts with no plugins enabled) and its own refresh socket `$XDG_RUNTIME_DIR/cbar-<name>.sock`. Running `cbar` without arguments behaves as before.
 
 ## Plugin Catalog
 
@@ -238,7 +247,7 @@ If you already downloaded a release archive, you can still pass it explicitly:
 git clone https://github.com/alexandreprates/cbar.git
 cd cbar
 
-version="v1.4.5"
+version="v1.5.0"
 archive="cbar-${version}-x86_64-unknown-linux-gnu.tar.gz"
 
 curl -LO "https://github.com/alexandreprates/cbar/releases/download/${version}/${archive}"
@@ -248,7 +257,7 @@ curl -LO "https://github.com/alexandreprates/cbar/releases/download/${version}/$
 The script also accepts the archive path through `CBAR_RELEASE_ARCHIVE`:
 
 ```bash
-CBAR_RELEASE_ARCHIVE=./cbar-v1.4.5-x86_64-unknown-linux-gnu.tar.gz ./scripts/install-from-release.sh
+CBAR_RELEASE_ARCHIVE=./cbar-v1.5.0-x86_64-unknown-linux-gnu.tar.gz ./scripts/install-from-release.sh
 ```
 
 Without an explicit archive path, `scripts/install-from-release.sh` first looks for exactly one local `cbar-*-x86_64-unknown-linux-gnu.tar.gz` file in the repository root. If none is available, it queries the latest GitHub release, resolves the current tag, and downloads the matching versioned archive automatically.
